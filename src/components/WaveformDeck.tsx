@@ -71,7 +71,7 @@ export function WaveformDeck({
 
       const midY = height / 2;
 
-      // Центральная линия 0 dB
+      // Center 0 dB axis
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -79,7 +79,7 @@ export function WaveformDeck({
       ctx.lineTo(width, midY);
       ctx.stroke();
 
-      // Опорные уровни -6 dB
+      // -6 dB reference lines
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
       ctx.setLineDash([3, 5]);
       for (const frac of [0.25, 0.75]) {
@@ -96,7 +96,7 @@ export function WaveformDeck({
       const ghostColor =
         activeTrack === 'processed' ? 'rgba(56, 198, 180, 0.16)' : 'rgba(229, 169, 60, 0.16)';
 
-      // Силуэт второго трека для визуального сравнения A/B
+      // Ghost trace of the alternate A/B channel
       if (ghostPeaks && ghostPeaks.length > 0) {
         const count = ghostPeaks.length;
         const stepX = width / count;
@@ -109,7 +109,7 @@ export function WaveformDeck({
         }
       }
 
-      // Активная осциллограмма
+      // Active waveform bars
       if (activePeaks && activePeaks.length > 0) {
         const count = activePeaks.length;
         const stepX = width / count;
@@ -132,7 +132,7 @@ export function WaveformDeck({
           drawRoundedBar(ctx, x, midY - amp, barW, amp * 2, r);
         }
 
-        // Линия воспроизведения / сканирования
+        // Playhead / scanline cursor
         if (isProcessing || progress > 0) {
           const cursorX = Math.max(1, Math.min(width - 1, playheadX));
           ctx.strokeStyle = isProcessing ? '#E5A93C' : '#EFECE6';
@@ -167,7 +167,7 @@ export function WaveformDeck({
 
   return (
     <div className="rounded-xl border border-[#272B34] bg-[#0C0D10] overflow-hidden">
-      {/* Верхняя полоса осциллографа: метки канала и A/B-переключатель */}
+      {/* Top oscilloscope bar: channel indicator and A/B switch */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#1E2128] bg-[#101216]">
         <div className="flex items-center gap-2.5">
           <span
@@ -182,18 +182,18 @@ export function WaveformDeck({
           />
           <span className="font-mono-tech text-[11px] uppercase tracking-[0.12em] text-[#989DA8]">
             {isProcessing
-              ? `DSP · ${processingStepName || 'Обработка'}`
+              ? `DSP · ${processingStepName || 'Processing'}`
               : activeTrack === 'processed'
-                ? 'ВЫХОД B · УНИКАЛИЗИРОВАННЫЙ'
-                : 'ВХОД A · ОРИГИНАЛ'}
+                ? 'OUTPUT B · PROCESSED'
+                : 'INPUT A · ORIGINAL'}
           </span>
         </div>
 
-        {/* Переключатель A / B */}
+        {/* A / B segmented toggle */}
         <div
           className="inline-flex items-center rounded-lg bg-[#181A1F] p-0.5 border border-[#272B34]"
           role="tablist"
-          aria-label="Сравнение A/B"
+          aria-label="A/B comparison"
         >
           <button
             type="button"
@@ -207,7 +207,7 @@ export function WaveformDeck({
                 : 'text-[#8C919D] hover:text-[#EFECE6] border border-transparent'
             }`}
           >
-            A · Оригинал
+            A · Original
           </button>
           <button
             type="button"
@@ -221,31 +221,33 @@ export function WaveformDeck({
                 : 'text-[#8C919D] hover:text-[#EFECE6] border border-transparent'
             }`}
           >
-            B · Обработанный
+            B · Processed
           </button>
         </div>
       </div>
 
-      {/* Поле осциллограммы с кликом для перемотки */}
+      {/* Interactive waveform viewport */}
       <div
         ref={containerRef}
         onClick={handleCanvasClick}
         className={`relative studio-grid select-none ${
           isProcessing ? 'cursor-wait' : 'cursor-pointer'
         }`}
-        title={isProcessing ? 'Идёт обработка...' : 'Нажмите на волну, чтобы перемотать'}
+        title={isProcessing ? 'Processing...' : 'Click anywhere on the waveform to seek'}
       >
         <canvas ref={canvasRef} className="block w-full h-[160px]" />
 
-        {/* Подписи уровней слева */}
+        {/* Level labels */}
         <div className="pointer-events-none absolute top-1.5 left-2.5 px-1.5 py-0.5 rounded bg-[#0C0D10]/80 font-mono-tech text-[10px] text-[#7D8290]">
           0 dBFS
         </div>
         <div className="pointer-events-none absolute bottom-1.5 left-2.5 px-1.5 py-0.5 rounded bg-[#0C0D10]/80 font-mono-tech text-[10px] text-[#7D8290]">
-          {hasProcessed && !isProcessing ? 'Фоновый силуэт — второй канал' : 'Нажмите на волну для перемотки'}
+          {hasProcessed && !isProcessing
+            ? 'Ghost trace shows comparison channel'
+            : 'Click anywhere on the waveform to seek'}
         </div>
 
-        {/* Оверлей процента во время обработки */}
+        {/* Processing percentage badge */}
         {isProcessing && (
           <div className="pointer-events-none absolute top-2 right-3 px-2 py-0.5 rounded bg-[#181A1F]/90 border border-[#E5A93C]/35 font-mono-tech text-[11px] text-[#E5A93C]">
             {processingPercent}%
@@ -253,14 +255,14 @@ export function WaveformDeck({
         )}
       </div>
 
-      {/* Транспортная панель */}
+      {/* Transport bar */}
       <div className="flex items-center justify-between gap-4 px-4 py-3 border-t border-[#1E2128] bg-[#121419]">
         <div className="flex items-center gap-3">
           <button
             type="button"
             disabled={isProcessing}
             onClick={onTogglePlay}
-            aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
             className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
               activeTrack === 'processed'
                 ? 'bg-[#E5A93C] text-[#111215] hover:bg-[#EEB854]'
@@ -278,9 +280,7 @@ export function WaveformDeck({
         </div>
 
         <div className="hidden sm:flex items-center gap-4 font-mono-tech text-[11px] text-[#626774]">
-          {hasProcessed && (
-            <span>Переключайте A / B прямо во время воспроизведения</span>
-          )}
+          {hasProcessed && <span>Toggle A / B live during playback</span>}
         </div>
       </div>
     </div>

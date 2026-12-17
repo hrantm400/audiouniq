@@ -1,21 +1,20 @@
 /**
- * DSP Engine — Модуль цифровой обработки сигналов
+ * DSP Engine — Browser-native digital signal processing pipeline
  *
- * Реализует все трансформации для уникализации аудио:
- * 1. Time stretching (WSOLA — сохраняет тональность)
- * 2. Микро-питч шифтинг (WSOLA + кубическая интерполяция — сохраняет длительность)
- * 3. Эквалайзер (biquad filters)
- * 4. Chorus/Flanger (стерео LFO)
- * 5. Noise injection (white / pink / vinyl)
- * 6. Reverb (аппаратная FFT-свёртка через OfflineAudioContext + ConvolverNode)
- * 7. Delay (slapback с выбором канала)
- * 8. Stereo width (mid/side обработка)
- * 9. Trim & Pad (синхронно по всем каналам)
- * 10. Normalize (совместный пик по всем каналам)
+ * Implements a 9-stage audio fingerprint reshaping chain:
+ * 1. Time stretching (WSOLA — pitch-preserving)
+ * 2. Micro pitch shifting (WSOLA + cubic Hermite resampling — duration-preserving)
+ * 3. Parametric EQ (3-band biquad filters)
+ * 4. Stereo Chorus / Flanger (90° L/R LFO phase offset)
+ * 5. Sub-threshold Noise Floor (white / pink / vinyl)
+ * 6. FFT Convolution Reverb (OfflineAudioContext + ConvolverNode)
+ * 7. Slapback Delay (left / right / both)
+ * 8. Stereo Width (Mid/Side matrix)
+ * 9. Joint Trim, Silence Pad & Joint Peak Normalization
  */
 
 // ============================================================
-// ТИПЫ И ИНТЕРФЕЙСЫ
+// TYPES & INTERFACES
 // ============================================================
 
 export type IntensityPreset = 'subtle' | 'balanced' | 'strong';
@@ -90,7 +89,7 @@ export interface ProcessingProgress {
 }
 
 // ============================================================
-// УТИЛИТЫ
+// UTILITIES
 // ============================================================
 
 function dbToLinear(db: number): number {
@@ -105,18 +104,18 @@ function randomChoice<T>(arr: T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
+function randomSignedRange(minAbs: number, maxAbs: number): number {
+  const sign = Math.random() < 0.5 ? -1 : 1;
+  return sign * randomRange(minAbs, maxAbs);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ============================================================
-// ГЕНЕРАЦИЯ СЛУЧАЙНЫХ ПАРАМЕТРОВ
+// RANDOM PARAMETER GENERATION
 // ============================================================
-
-function randomSignedRange(minAbs: number, maxAbs: number): number {
-  const sign = Math.random() < 0.5 ? -1 : 1;
-  return sign * randomRange(minAbs, maxAbs);
-}
 
 export function generateRandomParams(
   preset: IntensityPreset = 'balanced',
@@ -144,7 +143,12 @@ export function generateRandomParams(
     chorusDepth: randomRange(45 * scale, Math.min(240, 175 * scale)),
     chorusMix: Math.min(0.24, randomRange(0.05 * scale, 0.14 * scale)),
     noiseEnabled: toggles.noise,
-    noiseLevelDb: preset === 'subtle' ? randomRange(-54, -47) : preset === 'strong' ? randomRange(-44, -36) : randomRange(-50, -41),
+    noiseLevelDb:
+      preset === 'subtle'
+        ? randomRange(-54, -47)
+        : preset === 'strong'
+          ? randomRange(-44, -36)
+          : randomRange(-50, -41),
     noiseType: randomChoice(['white', 'pink', 'vinyl'] as const),
     reverbEnabled: toggles.reverb,
     reverbDecay: Math.min(1.1, randomRange(0.14 * scale, 0.68 * scale)),
@@ -165,8 +169,8 @@ export function generateRandomParams(
 // ============================================================
 
 /**
- * WSOLA (Waveform Similarity Overlap-Add) растяжение/сжатие времени без изменения высоты тона.
- * stretchFactor = outputLength / inputLength (>1 замедляет, <1 ускоряет).
+ * WSOLA (Waveform Similarity Overlap-Add) time stretching without pitch shift.
+ * stretchFactor = outputLength / inputLength (>1 slows down, <1 speeds up).
  */
 async function wsolaTimeStretch(
   input: Float32Array,
@@ -181,7 +185,10 @@ async function wsolaTimeStretch(
 
   const outLen = Math.max(1, Math.round(inLen * stretchFactor));
   const baseWin = sampleRate >= 30000 ? 2048 : 1024;
-  const winSize = Math.min(baseWin, Math.max(256, 1 << Math.floor(Math.log2(Math.max(256, inLen / 2)))));
+  const winSize = Math.min(
+    baseWin,
+    Math.max(256, 1 << Math.floor(Math.log2(Math.max(256, inLen / 2))))
+  );
 
   if (inLen < winSize * 2) {
     return resampleCubic(input, outLen);
@@ -190,7 +197,7 @@ async function wsolaTimeStretch(
   const synHop = winSize >> 2; // 75% overlap
   const searchRadius = Math.min(128, synHop >> 1);
 
-  // Предвычисленное окно Ханна
+  // Precomputed Hann window
   const window = new Float32Array(winSize);
   for (let i = 0; i < winSize; i++) {
     window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / winSize));
@@ -220,7 +227,7 @@ async function wsolaTimeStretch(
         let bestScore = -Infinity;
         let coarseBest = Math.max(minIn, Math.min(maxIn, nomInPos));
 
-        // Грубый поиск с шагом 4
+        // Coarse search (stride 4)
         for (let cand = minIn; cand <= maxIn; cand += 4) {
           let corr = 0;
           let energy = 1e-9;
@@ -237,7 +244,7 @@ async function wsolaTimeStretch(
           }
         }
 
-        // Точный поиск в окрестности ±3
+        // Fine search around coarse optimum (±3 samples)
         const fineMin = Math.max(minIn, coarseBest - 3);
         const fineMax = Math.min(maxIn, coarseBest + 3);
         bestInPos = coarseBest;
@@ -330,7 +337,7 @@ async function applyTimeStretch(
   onChunk?: (fraction: number) => void
 ): Promise<Float32Array> {
   if (Math.abs(rate - 1.0) < 0.005) return new Float32Array(buffer);
-  // rate > 1 ускоряет -> длительность уменьшается в 1 / rate раз
+  // rate > 1 speeds up -> output duration scales by 1 / rate
   return wsolaTimeStretch(buffer, sampleRate, 1.0 / rate, onChunk);
 }
 
@@ -342,15 +349,15 @@ async function applyPitchShift(
 ): Promise<Float32Array> {
   if (Math.abs(cents) < 0.5) return new Float32Array(buffer);
 
-  // ratio > 1 повышает высоту тона, ratio < 1 понижает
+  // ratio > 1 raises pitch, ratio < 1 lowers pitch
   const ratio = Math.pow(2, cents / 1200);
   const stretched = await wsolaTimeStretch(buffer, sampleRate, ratio, onChunk);
-  // Ресемплируем обратно в исходную длину -> сдвиг тона без изменения длительности
+  // Resample back to original length -> pure pitch shift without changing duration
   return resampleCubic(stretched, buffer.length);
 }
 
 // ============================================================
-// BIQUAD EQ
+// BIQUAD PARAMETRIC EQ
 // ============================================================
 
 interface BiquadCoeffs {
@@ -442,6 +449,7 @@ function applyBiquadFilter(
 
 function applyEQ(buffer: Float32Array, sampleRate: number, params: UniqueParams): Float32Array {
   if (!params.eqEnabled) return buffer;
+
   let output = applyBiquadFilter(buffer, sampleRate, {
     type: 'lowshelf',
     frequency: 120,
@@ -465,7 +473,7 @@ function applyEQ(buffer: Float32Array, sampleRate: number, params: UniqueParams)
 }
 
 // ============================================================
-// CHORUS / FLANGER
+// STEREO CHORUS / FLANGER
 // ============================================================
 
 function applyChorus(
@@ -511,7 +519,7 @@ function applyChorus(
 }
 
 // ============================================================
-// NOISE INJECTION
+// NOISE FLOOR INJECTION
 // ============================================================
 
 function generateNoise(length: number, sampleRate: number, type: 'white' | 'pink' | 'vinyl'): Float32Array {
@@ -574,6 +582,7 @@ function generateNoise(length: number, sampleRate: number, type: 'white' | 'pink
 
 function applyNoise(buffer: Float32Array, sampleRate: number, params: UniqueParams): Float32Array {
   if (!params.noiseEnabled) return buffer;
+
   const noiseLevel = dbToLinear(params.noiseLevelDb);
   const noise = generateNoise(buffer.length, sampleRate, params.noiseType);
 
@@ -586,7 +595,7 @@ function applyNoise(buffer: Float32Array, sampleRate: number, params: UniquePara
 }
 
 // ============================================================
-// REVERB (FFT CONVOLUTION VIA OFFLINEAUDIOCONTEXT)
+// FFT CONVOLUTION REVERB (OFFLINEAUDIOCONTEXT + CONVOLVERNODE)
 // ============================================================
 
 function generateReverbIR(sampleRate: number, decay: number, damping: number): Float32Array {
@@ -613,7 +622,7 @@ function generateReverbIR(sampleRate: number, decay: number, damping: number): F
     ir[i] += (Math.random() * 2 - 1) * decayEnv * 0.3;
   }
 
-  // Однополюсный ФНЧ для затухания высоких частот (damping) — O(N) вместо O(N*W)
+  // One-pole low-pass damping filter in O(N)
   const alpha = Math.max(0.05, Math.min(0.95, 1.0 - damping * 0.85));
   let prev = 0;
   for (let i = 0; i < irLength; i++) {
@@ -694,7 +703,7 @@ async function applyReverbChannels(
 }
 
 // ============================================================
-// DELAY & STEREO WIDTH
+// SLAPBACK DELAY & MID/SIDE STEREO WIDTH
 // ============================================================
 
 function applyDelayChannels(
@@ -746,7 +755,7 @@ function applyStereoWidth(channels: Float32Array[], width: number): Float32Array
 }
 
 // ============================================================
-// TRIM & PAD (СИНХРОННО ПО ВСЕМ КАНАЛАМ)
+// JOINT TRIM & SILENCE PAD
 // ============================================================
 
 function trimAndPadChannels(
@@ -788,7 +797,7 @@ function trimAndPadChannels(
     }
   }
 
-  // Если трек слишком тихий, не обрезаем его целиком
+  // Keep full signal if track is quieter than silence threshold
   if (startIdx < 0 || endIdx <= startIdx) {
     startIdx = 0;
     endIdx = len;
@@ -805,7 +814,7 @@ function trimAndPadChannels(
 }
 
 // ============================================================
-// НОРМАЛИЗАЦИЯ (СОВМЕСТНАЯ ПО ВСЕМ КАНАЛАМ)
+// JOINT PEAK NORMALIZATION
 // ============================================================
 
 function normalizeChannels(channels: Float32Array[], targetDb: number = -1.0): Float32Array[] {
@@ -835,19 +844,19 @@ function normalizeChannels(channels: Float32Array[], targetDb: number = -1.0): F
 }
 
 // ============================================================
-// ОСНОВНОЙ PIPELINE
+// MAIN PROCESSING PIPELINE
 // ============================================================
 
 export const PROCESSING_STEPS = [
   'Time Stretching',
   'Pitch Shifting',
-  'Эквалайзер',
-  'Chorus/Flanger',
-  'Шумовой фон',
-  'Реверберация',
-  'Delay и Стерео',
+  'Parametric EQ',
+  'Stereo Chorus',
+  'Noise Floor',
+  'FFT Reverb',
+  'Delay & Stereo',
   'Trim & Pad',
-  'Нормализация',
+  'Normalization',
 ] as const;
 
 export async function processAudioBuffer(
@@ -864,7 +873,7 @@ export async function processAudioBuffer(
     channels.push(new Float32Array(audioBuffer.getChannelData(ch)));
   }
 
-  // Шаг 1: Time Stretching
+  // Step 1: Time Stretching
   onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: 0 });
   await sleep(10);
   {
@@ -881,7 +890,7 @@ export async function processAudioBuffer(
   }
   onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: 100 });
 
-  // Шаг 2: Pitch Shifting
+  // Step 2: Pitch Shifting
   onProgress?.({ step: 2, totalSteps, stepName: PROCESSING_STEPS[1], percent: 0 });
   await sleep(10);
   {
@@ -898,44 +907,44 @@ export async function processAudioBuffer(
   }
   onProgress?.({ step: 2, totalSteps, stepName: PROCESSING_STEPS[1], percent: 100 });
 
-  // Шаг 3: Эквалайзер
+  // Step 3: Parametric EQ
   onProgress?.({ step: 3, totalSteps, stepName: PROCESSING_STEPS[2], percent: 0 });
   await sleep(10);
   channels = channels.map((ch) => applyEQ(ch, sampleRate, params));
   onProgress?.({ step: 3, totalSteps, stepName: PROCESSING_STEPS[2], percent: 100 });
 
-  // Шаг 4: Chorus/Flanger
+  // Step 4: Stereo Chorus
   onProgress?.({ step: 4, totalSteps, stepName: PROCESSING_STEPS[3], percent: 0 });
   await sleep(10);
   channels = channels.map((ch, idx) => applyChorus(ch, sampleRate, params, idx));
   onProgress?.({ step: 4, totalSteps, stepName: PROCESSING_STEPS[3], percent: 100 });
 
-  // Шаг 5: Шумовой фон
+  // Step 5: Noise Floor
   onProgress?.({ step: 5, totalSteps, stepName: PROCESSING_STEPS[4], percent: 0 });
   await sleep(10);
   channels = channels.map((ch) => applyNoise(ch, sampleRate, params));
   onProgress?.({ step: 5, totalSteps, stepName: PROCESSING_STEPS[4], percent: 100 });
 
-  // Шаг 6: Реверберация (FFT ConvolverNode)
+  // Step 6: FFT Convolution Reverb
   onProgress?.({ step: 6, totalSteps, stepName: PROCESSING_STEPS[5], percent: 0 });
   await sleep(10);
   channels = await applyReverbChannels(channels, sampleRate, params);
   onProgress?.({ step: 6, totalSteps, stepName: PROCESSING_STEPS[5], percent: 100 });
 
-  // Шаг 7: Delay и Стерео-база
+  // Step 7: Delay & Stereo Width
   onProgress?.({ step: 7, totalSteps, stepName: PROCESSING_STEPS[6], percent: 0 });
   await sleep(10);
   channels = applyDelayChannels(channels, sampleRate, params);
   channels = applyStereoWidth(channels, params.stereoWidth);
   onProgress?.({ step: 7, totalSteps, stepName: PROCESSING_STEPS[6], percent: 100 });
 
-  // Шаг 8: Trim & Pad
+  // Step 8: Trim & Pad
   onProgress?.({ step: 8, totalSteps, stepName: PROCESSING_STEPS[7], percent: 0 });
   await sleep(10);
   channels = trimAndPadChannels(channels, sampleRate, params);
   onProgress?.({ step: 8, totalSteps, stepName: PROCESSING_STEPS[7], percent: 100 });
 
-  // Шаг 9: Нормализация
+  // Step 9: Normalization
   onProgress?.({ step: 9, totalSteps, stepName: PROCESSING_STEPS[8], percent: 0 });
   await sleep(10);
   channels = normalizeChannels(channels, -1.0);
@@ -953,7 +962,7 @@ export async function processAudioBuffer(
 }
 
 /**
- * Конвертация AudioBuffer в WAV Blob (16-bit PCM)
+ * Encode an AudioBuffer into a 16-bit PCM WAV Blob.
  */
 export function audioBufferToWav(buffer: AudioBuffer): Blob {
   const numChannels = buffer.numberOfChannels;
@@ -1010,11 +1019,11 @@ function writeString(view: DataView, offset: number, str: string): void {
 }
 
 // ============================================================
-// ВИЗУАЛИЗАЦИЯ, МЕТРИКИ И ДЕМО-СИНТЕЗАТОР
+// WAVEFORM PEAKS, TELEMETRY & DEMO SYNTH
 // ============================================================
 
 /**
- * Вычисляет нормализованные амплитудные столбцы (0..1) для рендеринга осциллограммы.
+ * Compute normalized peak bars (0..1) for waveform canvas rendering.
  */
 export function computeWaveformPeaks(buffer: AudioBuffer, bars: number = 140): Float32Array {
   const peaks = new Float32Array(bars);
@@ -1075,7 +1084,7 @@ function measureBufferLevels(buffer: AudioBuffer): { peakDb: number; rmsDb: numb
 }
 
 /**
- * Считает телеметрию отличий между исходным и обработанным сигналом.
+ * Compute loudness, timing, and waveform divergence telemetry between original and processed audio.
  */
 export function computeSignalMetrics(original: AudioBuffer, processed: AudioBuffer): SignalMetrics {
   const orig = measureBufferLevels(original);
@@ -1091,8 +1100,14 @@ export function computeSignalMetrics(original: AudioBuffer, processed: AudioBuff
     refSum += origPeaks[i];
   }
   const envelopeDelta = Math.min(1, diffSum / refSum);
-  const durFactor = Math.min(0.45, Math.abs(processed.duration - original.duration) / Math.max(0.5, original.duration));
-  const fingerprintDeltaPct = Math.min(99, Math.max(18, Math.round((envelopeDelta * 0.68 + durFactor + 0.35) * 100)));
+  const durFactor = Math.min(
+    0.45,
+    Math.abs(processed.duration - original.duration) / Math.max(0.5, original.duration)
+  );
+  const fingerprintDeltaPct = Math.min(
+    99,
+    Math.max(18, Math.round((envelopeDelta * 0.68 + durFactor + 0.35) * 100))
+  );
 
   return {
     originalPeakDb: orig.peakDb,
@@ -1105,7 +1120,7 @@ export function computeSignalMetrics(original: AudioBuffer, processed: AudioBuff
 }
 
 /**
- * Синтезирует тёплый 4-секундный стерео электропиано-фрагмент для быстрого теста без загрузки файла.
+ * Synthesize a warm 4-second stereo Rhodes-style chord progression & arpeggio for one-click testing.
  */
 export function createDemoAudioBuffer(ctx: BaseAudioContext): AudioBuffer {
   const sampleRate = ctx.sampleRate;
@@ -1115,7 +1130,7 @@ export function createDemoAudioBuffer(ctx: BaseAudioContext): AudioBuffer {
   const left = buffer.getChannelData(0);
   const right = buffer.getChannelData(1);
 
-  // Два мягких аккорда (Am9 -> Fmaj7) + верхний арпеджио-мотив
+  // Two warm chords (Am9 -> Fmaj7) + rhythmic top arpeggio
   const chords = [
     { start: 0.0, end: 2.0, freqs: [220.0, 261.63, 329.63, 392.0, 493.88] },
     { start: 2.0, end: 4.0, freqs: [174.61, 220.0, 261.63, 329.63, 440.0] },
@@ -1134,26 +1149,28 @@ export function createDemoAudioBuffer(ctx: BaseAudioContext): AudioBuffer {
         for (let k = 0; k < chord.freqs.length; k++) {
           const f = chord.freqs[k];
           const pan = 0.25 + (k / (chord.freqs.length - 1)) * 0.5;
-          const tone = Math.sin(2 * Math.PI * f * lt) + 0.22 * Math.sin(4 * Math.PI * f * lt) * Math.exp(-lt * 3.5);
+          const tone =
+            Math.sin(2 * Math.PI * f * lt) + 0.22 * Math.sin(4 * Math.PI * f * lt) * Math.exp(-lt * 3.5);
           l += tone * env * (1 - pan) * 0.22;
           r += tone * env * pan * 0.22;
         }
       }
     }
 
-    // Мягкий ритмичный арпеджио каждые 0.5 с
+    // Soft rhythmic arpeggio every 0.5 s
     const noteIdx = Math.floor(t / 0.5);
     if (noteIdx >= 0 && noteIdx < arpNotes.length) {
       const nt = t - noteIdx * 0.5;
       const nEnv = Math.min(1, nt * 80) * Math.exp(-nt * 6.5);
       const nf = arpNotes[noteIdx];
-      const bell = Math.sin(2 * Math.PI * nf * nt) + 0.15 * Math.sin(6 * Math.PI * nf * nt) * Math.exp(-nt * 12);
+      const bell =
+        Math.sin(2 * Math.PI * nf * nt) + 0.15 * Math.sin(6 * Math.PI * nf * nt) * Math.exp(-nt * 12);
       const pan = noteIdx % 2 === 0 ? 0.35 : 0.65;
       l += bell * nEnv * (1 - pan) * 0.35;
       r += bell * nEnv * pan * 0.35;
     }
 
-    // Лёгкий бас-пульс
+    // Warm bass pulse
     const beatT = t % 1.0;
     const bassFreq = t < 2.0 ? 110.0 : 87.31;
     const bassEnv = Math.min(1, beatT * 40) * Math.exp(-beatT * 4.0);

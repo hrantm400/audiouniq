@@ -42,9 +42,9 @@ interface FileInfo {
 type AppState = 'idle' | 'loaded' | 'processing' | 'done' | 'error';
 
 const PRESETS: { id: IntensityPreset; label: string; hint: string }[] = [
-  { id: 'subtle', label: 'Мягкий', hint: 'Минимальное вмешательство, практически неотличимо на слух' },
-  { id: 'balanced', label: 'Баланс', hint: 'Оптимальный сдвиг отпечатка при чистом звучании' },
-  { id: 'strong', label: 'Сильный', hint: 'Глубокая перестройка спектра, темпа и пространства' },
+  { id: 'subtle', label: 'Subtle', hint: 'Minimal intervention, virtually transparent to the ear' },
+  { id: 'balanced', label: 'Balanced', hint: 'Optimal fingerprint shift with clean playback quality' },
+  { id: 'strong', label: 'Strong', hint: 'Deep spectral, timing, and spatial reshaping' },
 ];
 
 interface ChainModuleDef {
@@ -62,7 +62,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Time Stretch',
     toggleKey: 'timeStretch',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return 'WSOLA';
       const pct = (p.tempoRate - 1) * 100;
       return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
@@ -74,7 +74,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Pitch Shift',
     toggleKey: 'pitchShift',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return '±50 ¢';
       return `${p.pitchCents >= 0 ? '+' : ''}${p.pitchCents.toFixed(1)} ¢`;
     },
@@ -85,8 +85,8 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Parametric EQ',
     toggleKey: 'eq',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
-      if (!p) return '3 полосы';
+      if (!on) return 'off';
+      if (!p) return '3-band';
       return `${p.lowCutDb.toFixed(1)} / +${p.midBoostDb.toFixed(1)} dB`;
     },
   },
@@ -96,9 +96,9 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Stereo Chorus',
     toggleKey: 'chorus',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return 'LFO 90°';
-      return `${p.chorusRate.toFixed(1)} Гц · ${Math.round(p.chorusMix * 100)}%`;
+      return `${p.chorusRate.toFixed(1)} Hz · ${Math.round(p.chorusMix * 100)}%`;
     },
   },
   {
@@ -107,7 +107,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Noise Floor',
     toggleKey: 'noise',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return '−45 dB';
       return `${p.noiseType} · ${p.noiseLevelDb.toFixed(0)} dB`;
     },
@@ -118,9 +118,9 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'FFT Reverb',
     toggleKey: 'reverb',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return 'Convolver';
-      return `${p.reverbDecay.toFixed(2)} с`;
+      return `${p.reverbDecay.toFixed(2)} s`;
     },
   },
   {
@@ -129,10 +129,10 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Slapback Delay',
     toggleKey: 'delay',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
-      if (!p) return '10–35 мс';
+      if (!on) return 'off';
+      if (!p) return '10–35 ms';
       const ch = p.delayChannel === 'both' ? 'L+R' : p.delayChannel === 'left' ? 'L' : 'R';
-      return `${p.delayMs.toFixed(0)} мс · ${ch}`;
+      return `${p.delayMs.toFixed(0)} ms · ${ch}`;
     },
   },
   {
@@ -141,7 +141,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     title: 'Stereo Width',
     toggleKey: 'stereoWidth',
     formatValue: (p, on) => {
-      if (!on) return 'выкл';
+      if (!on) return 'off';
       if (!p) return 'Mid/Side';
       return `${p.stereoWidth.toFixed(2)}×`;
     },
@@ -153,8 +153,8 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     toggleKey: 'trimPad',
     formatValue: (p, on) => {
       if (!on) return '−1.0 dBFS';
-      if (!p) return '+паузы · −1 dB';
-      return `+${p.padStart.toFixed(2)}с · −1.0 dB`;
+      if (!p) return '+pad · −1 dB';
+      return `+${p.padStart.toFixed(2)}s · −1.0 dB`;
     },
   },
 ];
@@ -172,16 +172,16 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [dragOver, setDragOver] = useState(false);
 
-  // Настройки обработки
+  // Processing configuration
   const [preset, setPreset] = useState<IntensityPreset>('balanced');
   const [toggles, setToggles] = useState<ModuleToggles>(DEFAULT_MODULE_TOGGLES);
 
-  // Состояние A/B плеера
+  // Live A/B player state
   const [activeTrack, setActiveTrack] = useState<'original' | 'processed'>('original');
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
 
-  // Refs для аудиодвижка и тайминга воспроизведения
+  // Web Audio & playhead refs
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -215,7 +215,7 @@ export default function App() {
         try {
           sourceRef.current.stop();
         } catch {
-          // ignore
+          // ignore already-stopped node
         }
         sourceRef.current = null;
       }
@@ -299,7 +299,7 @@ export default function App() {
     [activeBuffer, isPlaying, startPlayback]
   );
 
-  // Живое переключение A/B без остановки воспроизведения
+  // Seamless live A/B switching while preserving relative playback position
   const handleSelectTrack = useCallback(
     (track: 'original' | 'processed') => {
       if (track === activeTrack) return;
@@ -342,7 +342,7 @@ export default function App() {
     [stopPlayback]
   );
 
-  // Загрузка файла с диска
+  // Load audio file from disk
   const handleFile = useCallback(
     async (file: File) => {
       try {
@@ -364,14 +364,14 @@ export default function App() {
           sampleRate: audioBuffer.sampleRate,
         });
       } catch (err) {
-        setErrorMsg(`Не удалось декодировать файл «${file.name}»: ${(err as Error).message}`);
+        setErrorMsg(`Failed to decode "${file.name}": ${(err as Error).message}`);
         setAppState('error');
       }
     },
     [getAudioContext, loadDecodedBuffer, stopPlayback]
   );
 
-  // Быстрый демо-сигнал
+  // Synthesize demo audio buffer
   const handleLoadDemo = useCallback(async () => {
     const ctx = getAudioContext();
     if (ctx.state === 'suspended') {
@@ -401,7 +401,7 @@ export default function App() {
     [handleFile]
   );
 
-  // Запуск DSP-обработки
+  // Run DSP chain
   const handleProcess = useCallback(async () => {
     if (!originalBuffer) return;
 
@@ -409,7 +409,7 @@ export default function App() {
     const newParams = generateRandomParams(preset, toggles);
     setParams(newParams);
     setAppState('processing');
-    setProgress({ step: 1, totalSteps: PROCESSING_STEPS.length, stepName: 'Инициализация...', percent: 0 });
+    setProgress({ step: 1, totalSteps: PROCESSING_STEPS.length, stepName: 'Initializing...', percent: 0 });
 
     try {
       const result = await processAudioBuffer(originalBuffer, newParams, (p) => {
@@ -421,7 +421,7 @@ export default function App() {
       setActiveTrack('processed');
       setAppState('done');
     } catch (err) {
-      setErrorMsg(`Ошибка DSP-обработки: ${(err as Error).message}`);
+      setErrorMsg(`DSP processing failed: ${(err as Error).message}`);
       setAppState('error');
     }
   }, [originalBuffer, preset, toggles, stopPlayback]);
@@ -489,7 +489,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#111215] text-[#EFECE6] flex flex-col">
-      {/* Скрытый файловый инпут */}
+      {/* Hidden file input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -503,7 +503,7 @@ export default function App() {
         }}
       />
 
-      {/* Студийная шапка */}
+      {/* Studio Header */}
       <header className="border-b border-[#23262E] bg-[#14161B]/95 sticky top-0 z-20 backdrop-blur-sm">
         <div className="max-w-6xl mx-auto px-5 py-3.5 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -517,14 +517,14 @@ export default function App() {
                   DSP v2.0
                 </span>
               </div>
-              <p className="text-xs text-[#8C919D]">Локальный уникализатор аудиоотпечатка</p>
+              <p className="text-xs text-[#8C919D]">Local Audio Fingerprint Studio</p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#181A1F] border border-[#272B34] text-[11px] text-[#989DA8]">
               <ShieldCheck size={13} className="text-[#38C6B4]" />
-              <span>100% локально в браузере</span>
+              <span>100% local in browser</span>
             </div>
             <a
               href="https://github.com/hrantm400/audiouniq"
@@ -538,13 +538,13 @@ export default function App() {
         </div>
       </header>
 
-      {/* Основная студийная консоль */}
+      {/* Main Studio Console */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-5 py-4">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* ЛЕВАЯ ЧАСТЬ: РАБОЧАЯ ДЕКА И ОСЦИЛЛОГРАФ */}
+          {/* LEFT: PRIMARY DECK & OSCILLOSCOPE */}
           <section className="lg:col-span-7 xl:col-span-8 space-y-4">
             <div className="chassis-panel rounded-2xl p-5 space-y-5">
-              {/* IDLE: зона загрузки */}
+              {/* IDLE: Upload Bay */}
               {appState === 'idle' && (
                 <div
                   role="button"
@@ -572,7 +572,6 @@ export default function App() {
                       : 'border-[#2D313C] hover:border-[#464B59] bg-[#0C0D10]'
                   }`}
                 >
-                  {/* Декоративный осциллограф-фон */}
                   <div className="studio-grid px-6 py-12 text-center space-y-6">
                     <div className="mx-auto w-14 h-14 rounded-xl bg-[#181A1F] border border-[#2E323D] flex items-center justify-center text-[#E5A93C]">
                       <Upload size={24} />
@@ -580,10 +579,10 @@ export default function App() {
 
                     <div className="space-y-1.5 max-w-md mx-auto">
                       <h2 className="text-xl font-semibold text-[#EFECE6] tracking-tight">
-                        Перетащите аудиофайл в деку
+                        Drop an audio track into the deck
                       </h2>
                       <p className="text-sm text-[#8C919D]">
-                        Меняет цифровой fingerprint через WSOLA, EQ, стерео-хорус и FFT-реверберацию без загрузки на сервер.
+                        Reshapes the digital acoustic fingerprint via WSOLA, parametric EQ, stereo chorus, and FFT reverb — entirely on your device.
                       </p>
                       <p className="font-mono-tech text-[11px] text-[#626774] pt-1">
                         MP3 · WAV · FLAC · OGG · M4A
@@ -600,7 +599,7 @@ export default function App() {
                         className="px-5 py-2.5 rounded-lg bg-[#E5A93C] hover:bg-[#EEB854] text-[#111215] font-semibold text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
                       >
                         <Upload size={16} />
-                        Выбрать аудиофайл
+                        Choose Audio File
                       </button>
 
                       <button
@@ -612,21 +611,21 @@ export default function App() {
                         className="px-4 py-2.5 rounded-lg bg-[#181A1F] hover:bg-[#23262F] border border-[#2D313C] text-[#EFECE6] text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
                       >
                         <Sparkles size={15} className="text-[#38C6B4]" />
-                        Попробовать демо-трек
+                        Try Demo Track
                       </button>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* ERROR: экран ошибки */}
+              {/* ERROR: Recovery State */}
               {appState === 'error' && (
                 <div className="rounded-xl border border-red-500/30 bg-red-500/[0.06] p-8 text-center space-y-4">
                   <div className="w-12 h-12 mx-auto rounded-xl bg-red-500/15 flex items-center justify-center text-red-400">
                     <AlertCircle size={24} />
                   </div>
                   <div className="space-y-1">
-                    <p className="text-base font-semibold text-red-200">Не удалось обработать файл</p>
+                    <p className="text-base font-semibold text-red-200">Unable to process audio</p>
                     <p className="text-sm text-red-200/70 max-w-md mx-auto">{errorMsg}</p>
                   </div>
                   <div className="flex items-center justify-center gap-3 pt-1">
@@ -635,23 +634,23 @@ export default function App() {
                       onClick={() => fileInputRef.current?.click()}
                       className="px-4 py-2 rounded-lg bg-[#E5A93C] text-[#111215] text-sm font-semibold hover:bg-[#EEB854] transition-colors cursor-pointer"
                     >
-                      Выбрать другой файл
+                      Choose Another File
                     </button>
                     <button
                       type="button"
                       onClick={handleReset}
                       className="px-4 py-2 rounded-lg bg-[#1E2128] border border-[#2D313C] text-[#EFECE6] text-sm hover:bg-[#272B34] transition-colors cursor-pointer"
                     >
-                      Сбросить
+                      Reset
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* LOADED / PROCESSING / DONE: активная дека */}
+              {/* LOADED / PROCESSING / DONE: Active Deck */}
               {fileInfo && (appState === 'loaded' || appState === 'processing' || appState === 'done') && (
                 <>
-                  {/* Инфо-полоса загруженного файла */}
+                  {/* Loaded file strip */}
                   <div
                     onDragEnter={(e) => {
                       e.preventDefault();
@@ -683,8 +682,8 @@ export default function App() {
                           )}
                         </div>
                         <p className="font-mono-tech text-[11px] text-[#8C919D]">
-                          {formatDuration(fileInfo.duration)} · {fileInfo.channels === 2 ? 'Стерео' : 'Моно'} ·{' '}
-                          {Math.round(fileInfo.sampleRate / 100) / 10} кГц · {formatSize(fileInfo.size)}
+                          {formatDuration(fileInfo.duration)} · {fileInfo.channels === 2 ? 'Stereo' : 'Mono'} ·{' '}
+                          {Math.round(fileInfo.sampleRate / 100) / 10} kHz · {formatSize(fileInfo.size)}
                         </p>
                       </div>
                     </div>
@@ -696,14 +695,14 @@ export default function App() {
                         onClick={() => fileInputRef.current?.click()}
                         className="px-3 py-1.5 rounded-lg bg-[#1E2128] hover:bg-[#272B34] border border-[#2D313C] text-xs font-medium text-[#EFECE6] transition-colors cursor-pointer disabled:opacity-40"
                       >
-                        Заменить
+                        Replace
                       </button>
                       <button
                         type="button"
                         disabled={appState === 'processing'}
                         onClick={handleReset}
-                        title="Сбросить"
-                        aria-label="Сбросить"
+                        title="Reset"
+                        aria-label="Reset"
                         className="p-1.5 rounded-lg bg-[#1E2128] hover:bg-[#272B34] border border-[#2D313C] text-[#989DA8] hover:text-[#EFECE6] transition-colors cursor-pointer disabled:opacity-40"
                       >
                         <RotateCcw size={14} />
@@ -711,7 +710,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Интерактивная осциллограмма + A/B-плеер */}
+                  {/* Interactive Waveform & A/B Player */}
                   <WaveformDeck
                     originalPeaks={originalPeaks}
                     processedPeaks={processedPeaks}
@@ -727,7 +726,7 @@ export default function App() {
                     processingStepName={progress?.stepName}
                   />
 
-                  {/* Панель действий */}
+                  {/* Primary Action Row */}
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
@@ -739,18 +738,18 @@ export default function App() {
                         <>
                           <Loader2 size={17} className="animate-spin" />
                           <span>
-                            Обработка · Шаг {Math.max(1, progress?.step ?? 1)}/{progress?.totalSteps ?? PROCESSING_STEPS.length} ({overallPercent}%)
+                            Processing · Step {Math.max(1, progress?.step ?? 1)}/{progress?.totalSteps ?? PROCESSING_STEPS.length} ({overallPercent}%)
                           </span>
                         </>
                       ) : processedBuffer ? (
                         <>
                           <RefreshCw size={16} />
-                          <span>Уникализировать ещё раз</span>
+                          <span>Generate New Variant</span>
                         </>
                       ) : (
                         <>
                           <Sliders size={16} />
-                          <span>Уникализировать</span>
+                          <span>Process Track</span>
                         </>
                       )}
                     </button>
@@ -762,34 +761,34 @@ export default function App() {
                         className="py-3 px-5 rounded-xl bg-[#38C6B4]/15 hover:bg-[#38C6B4]/25 border border-[#38C6B4]/40 text-[#38C6B4] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
                       >
                         <Download size={16} />
-                        <span>Скачать WAV</span>
+                        <span>Download WAV</span>
                       </button>
                     )}
                   </div>
 
-                  {/* Телеметрия результата */}
+                  {/* Output Telemetry */}
                   {appState === 'done' && metrics && processedBuffer && (
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
                       <MetricCell
-                        label="Сдвиг отпечатка"
+                        label="Fingerprint Delta"
                         value={`~${metrics.fingerprintDeltaPct}%`}
                         accent="amber"
                       />
                       <MetricCell
-                        label="Длительность"
-                        value={`${processedBuffer.duration.toFixed(2)} с`}
-                        sub={`${metrics.durationDeltaMs >= 0 ? '+' : ''}${metrics.durationDeltaMs} мс`}
+                        label="Duration"
+                        value={`${processedBuffer.duration.toFixed(2)} s`}
+                        sub={`${metrics.durationDeltaMs >= 0 ? '+' : ''}${metrics.durationDeltaMs} ms`}
                       />
                       <MetricCell
-                        label="Пиковый уровень"
+                        label="Peak Level"
                         value={`${metrics.processedPeakDb.toFixed(1)} dBFS`}
-                        sub={`было ${metrics.originalPeakDb.toFixed(1)} dB`}
+                        sub={`was ${metrics.originalPeakDb.toFixed(1)} dB`}
                         accent="teal"
                       />
                       <MetricCell
-                        label="Громкость RMS"
+                        label="RMS Loudness"
                         value={`${metrics.processedRmsDb.toFixed(1)} dB`}
-                        sub={`пресет: ${PRESETS.find((p) => p.id === params?.preset)?.label ?? 'Баланс'}`}
+                        sub={`preset: ${PRESETS.find((p) => p.id === params?.preset)?.label ?? 'Balanced'}`}
                       />
                     </div>
                   )}
@@ -797,35 +796,35 @@ export default function App() {
               )}
             </div>
 
-            {/* Компактная заметка о CLI-версии */}
+            {/* Compact CLI Tip */}
             <div className="rounded-xl border border-[#22252D] bg-[#14161B] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#8C919D]">
-              <span>Нужна пакетная обработка в терминале с FFmpeg и MP3/FLAC экспортом?</span>
+              <span>Need batch terminal processing with FFmpeg and MP3/FLAC export?</span>
               <code className="font-mono-tech text-[11px] px-2 py-1 rounded bg-[#0C0D10] border border-[#272B34] text-[#EFECE6]">
                 python audio_unique.py input.mp3 output.mp3
               </code>
             </div>
           </section>
 
-          {/* ПРАВАЯ ЧАСТЬ: РЭК DSP-ЦЕПИ (9 МОДУЛЕЙ) */}
+          {/* RIGHT: 9-MODULE DSP SIGNAL CHAIN RACK */}
           <aside className="lg:col-span-5 xl:col-span-4 chassis-panel rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="font-mono-tech text-xs uppercase tracking-[0.14em] text-[#989DA8]">
-                  Цепь обработки
+                  Signal Chain
                 </h2>
                 <p className="text-xs text-[#626774] mt-0.5">
-                  Активно {enabledCount} из {CHAIN_MODULES.length} модулей
+                  {enabledCount} of {CHAIN_MODULES.length} modules active
                 </p>
               </div>
               {appState === 'done' && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#38C6B4]/15 border border-[#38C6B4]/30 text-[11px] font-medium text-[#38C6B4]">
                   <Check size={12} />
-                  Готово
+                  Ready
                 </span>
               )}
             </div>
 
-            {/* Переключатель интенсивности */}
+            {/* Intensity Preset Selector */}
             <div className="space-y-1.5">
               <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0C0D10] border border-[#23262E]">
                 {PRESETS.map((item) => {
@@ -850,7 +849,7 @@ export default function App() {
               <p className="text-[11px] text-[#626774] leading-relaxed">{activePresetInfo.hint}</p>
             </div>
 
-            {/* Вертикальный рэк из 9 модулей */}
+            {/* Vertical 9-Module Rack */}
             <div className="divide-y divide-[#22252D] rounded-xl border border-[#23262E] bg-[#121419] overflow-hidden">
               {CHAIN_MODULES.map((mod) => {
                 const enabled = toggles[mod.toggleKey];
@@ -872,9 +871,9 @@ export default function App() {
                       disabled={appState === 'processing'}
                       onClick={() => toggleModule(mod.toggleKey)}
                       className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer disabled:cursor-wait group"
-                      title={enabled ? 'Отключить модуль' : 'Включить модуль'}
+                      title={enabled ? 'Bypass module' : 'Enable module'}
                     >
-                      {/* Светодиод состояния */}
+                      {/* Status LED */}
                       <span
                         className={`w-2 h-2 rounded-full flex-shrink-0 transition-colors ${
                           isRunningStep
@@ -917,7 +916,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Футер */}
+      {/* Footer */}
       <footer className="border-t border-[#1E2128] py-3.5">
         <div className="max-w-6xl mx-auto px-5 flex flex-wrap items-center justify-between gap-2 font-mono-tech text-[11px] text-[#626774]">
           <span>AUDIO UNIQUE · WSOLA + BIQUAD EQ + FFT CONVOLVER</span>
@@ -965,7 +964,7 @@ function formatDuration(seconds: number): string {
 }
 
 function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

@@ -22,6 +22,7 @@
 ## Highlights
 
 - **100% Local Processing** — In the Web Studio, files are decoded and processed directly in your browser using the Web Audio API. No uploads, no backend, no telemetry.
+- **Vocal Remover (Instrumental Mode)** — Optional STFT Mid/Side vocal suppression (`Natural`, `Strong`, `Max`) that removes center-panned vocals while preserving sub-bass/kick (`< 140 Hz`) and stereo instrumentation. Includes a one-click **Music only** mode to extract a clean instrumental without altering tempo or pitch.
 - **9-Stage Modular Signal Chain** — Toggle any DSP stage on or off individually directly from the rack.
 - **3 Intensity Presets** — `Subtle`, `Balanced`, and `Strong` scale randomization ranges to match your target transparency vs. transformation depth.
 - **Interactive Oscilloscope & Live A/B Monitoring** — Switch seamlessly between **A (Original)** and **B (Processed)** during playback, click anywhere on the waveform to seek, and visually compare timing/level shifts against the ghost trace.
@@ -30,10 +31,11 @@
 
 ---
 
-## DSP Pipeline (9 Stages)
+## DSP Pipeline
 
 | # | Module | Engine (Web / CLI) | Role |
 |---|---|---|---|
+| `00` | **Vocal Remover** *(opt.)* | STFT Mid/Side (`2048-pt FFT`) | Strips center vocals (`160 Hz – 6 kHz`) while preserving bass (`< 140 Hz`) & stereo music |
 | `01` | **Time Stretch** | WSOLA / Phase Vocoder (`librosa`) | Shifts tempo (±1.5–9%) without altering musical pitch |
 | `02` | **Pitch Shift** | WSOLA + cubic Hermite resampling / `librosa` | Applies micro pitch shift (±10–70 cents) while preserving track duration |
 | `03` | **Parametric EQ** | 3-band Biquad filters | Low-shelf cut, peaking mid-band boost, and high-shelf attenuation |
@@ -88,6 +90,9 @@ Usage examples:
 ```bash
 # Full randomization (every run generates a fresh parameter set)
 python audio_unique.py input.mp3 output.mp3
+
+# Remove vocals (keep instrumental & bass) + reshape fingerprint
+python audio_unique.py input.mp3 instrumental.mp3 --remove-vocals --vocal-strength 0.94
 
 # Reproducible output with a fixed seed
 python audio_unique.py input.mp3 output.mp3 --seed 42

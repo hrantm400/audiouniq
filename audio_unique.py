@@ -117,6 +117,10 @@ def generate_random_params() -> dict:
     Each invocation yields a distinct parameter fingerprint.
     """
     return {
+        # Vocal removal (optional, runs first)
+        'remove_vocals': False,
+        'vocal_strength': 0.94,
+
         # Pitch shifting
         'pitch_cents': random.uniform(PITCH_SHIFT_CENTS_MIN, PITCH_SHIFT_CENTS_MAX),
 
@@ -162,6 +166,10 @@ def print_params(params: dict):
     print("\n" + "=" * 60)
     print("  APPLIED DSP PARAMETERS")
     print("=" * 60)
+    if params.get('remove_vocals'):
+        print(f"  Vocal remover:    enabled (strength={params.get('vocal_strength', 0.94):.2f})")
+    else:
+        print("  Vocal remover:    disabled")
     print(f"  Pitch shift:      {params['pitch_cents']:+.1f} cents")
     print(f"  Tempo change:     {(params['tempo_rate'] - 1) * 100:+.1f}%")
     print(f"  EQ low shelf:     {params['low_cut_db']:.1f} dB @ <{LOW_CUT_FREQ} Hz")
@@ -203,6 +211,61 @@ def print_params(params: dict):
 # ============================================================
 # DSP MODULES
 # ============================================================
+
+def apply_vocal_removal(audio: np.ndarray, sr: int, params: dict) -> np.ndarray:
+    """
+    Frequency-selective STFT Mid/Side vocal remover.
+    Preserves sub-bass/kick (< 140 Hz) and stereo instrumentation while
+    suppressing center-panned vocals across 160 Hz - 6 kHz.
+    """
+    if not params.get('remove_vocals', False):
+        return audio
+
+    strength = float(np.clip(params.get('vocal_strength', 0.94), 0.0, 1.0))
+
+    # Mono fallback: attenuate primary vocal formant bands
+    if audio.ndim == 1:
+        out = _apply_peaking_eq(audio, sr, 1100.0, -10.0 * strength, 0.85)
+        out = _apply_peaking_eq(out, sr, 2700.0, -8.0 * strength, 1.1)
+        return out
+
+    nperseg = 2048
+    noverlap = 1536
+    freqs, _, z_left = scipy_signal.stft(audio[0], fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
+    _, _, z_right = scipy_signal.stft(audio[1], fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
+
+    mid = 0.5 * (z_left + z_right)
+    side = 0.5 * (z_left - z_right)
+
+    # Smooth vocal-band frequency weights
+    w_freq = np.zeros_like(freqs)
+    ramp_lo = (freqs >= 140.0) & (freqs <= 240.0)
+    w_freq[ramp_lo] = 0.5 - 0.5 * np.cos(np.pi * (freqs[ramp_lo] - 140.0) / 100.0)
+    w_freq[(freqs > 240.0) & (freqs <= 5600.0)] = 1.0
+    ramp_hi = (freqs > 5600.0) & (freqs <= 8500.0)
+    w_freq[ramp_hi] = 1.0 - 0.55 * (0.5 - 0.5 * np.cos(np.pi * (freqs[ramp_hi] - 5600.0) / 2900.0))
+    w_freq[freqs > 8500.0] = 0.25
+    w_freq = w_freq[:, np.newaxis]
+
+    e_mid = np.abs(mid) ** 2
+    e_side = np.abs(side) ** 2
+    center_ratio = e_mid / (e_mid + e_side + 1e-12)
+
+    center_mask = np.clip((center_ratio - 0.35) / 0.65, 0.0, 1.0)
+    mid_gain = np.clip(1.0 - strength * w_freq * (center_mask ** 1.25), 0.0, 1.0)
+
+    bleed_mask = np.clip((center_ratio - 0.80) / 0.20, 0.0, 1.0)
+    side_gain = 1.0 - 0.16 * strength * w_freq * bleed_mask
+
+    new_mid = mid * mid_gain
+    new_side = side * side_gain
+
+    _, out_l = scipy_signal.istft(new_mid + new_side, fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
+    _, out_r = scipy_signal.istft(new_mid - new_side, fs=sr, window='hann', nperseg=nperseg, noverlap=noverlap)
+
+    orig_len = audio.shape[1]
+    return np.stack([out_l[:orig_len], out_r[:orig_len]])
+
 
 def apply_pitch_shift(audio: np.ndarray, sr: int, cents: float) -> np.ndarray:
     """
@@ -742,6 +805,14 @@ def process_audio(
         channels = 1 if audio.ndim == 1 else audio.shape[0]
         print(f"OK ({original_duration:.1f}s, {channels}ch, {sr} Hz)")
 
+    # Step 1b: Optional Vocal Removal (must run before spatial/time effects)
+    if params.get('remove_vocals', False):
+        if verbose:
+            print("Vocal removal (STFT Mid/Side)...", end=" ", flush=True)
+        audio = apply_vocal_removal(audio, sr, params)
+        if verbose:
+            print(f"OK (strength={params.get('vocal_strength', 0.94):.2f})")
+
     # Step 2: Time Stretching
     if verbose:
         print("Time stretching...", end=" ", flush=True)
@@ -846,6 +917,7 @@ def main():
         epilog="""
 Examples:
   python audio_unique.py input.mp3 output.mp3
+  python audio_unique.py input.mp3 instrumental.mp3 --remove-vocals
   python audio_unique.py input.wav output.flac --seed 42
   python audio_unique.py input.mp3 output.wav --pitch 25 --tempo 1.05
   python audio_unique.py input.flac output.mp3 --no-chorus --no-reverb
@@ -885,6 +957,17 @@ Examples:
         default=None,
         help='Noise texture type',
     )
+    parser.add_argument(
+        '--remove-vocals',
+        action='store_true',
+        help='Remove center-panned vocals while preserving bass & stereo music (STFT Mid/Side)',
+    )
+    parser.add_argument(
+        '--vocal-strength',
+        type=float,
+        default=0.94,
+        help='Vocal suppression strength from 0.0 to 1.0 (default: 0.94)',
+    )
     parser.add_argument('--no-chorus', action='store_true', help='Disable stereo chorus')
     parser.add_argument('--no-reverb', action='store_true', help='Disable reverb')
     parser.add_argument('--no-delay', action='store_true', help='Disable slapback delay')
@@ -910,6 +993,9 @@ Examples:
         params['noise_level_db'] = args.noise_db
     if args.noise_type is not None:
         params['noise_type'] = args.noise_type
+    if args.remove_vocals:
+        params['remove_vocals'] = True
+        params['vocal_strength'] = args.vocal_strength
     if args.no_chorus:
         params['chorus_enabled'] = False
     if args.no_reverb:

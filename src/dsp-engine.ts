@@ -18,8 +18,10 @@
 // ============================================================
 
 export type IntensityPreset = 'subtle' | 'balanced' | 'strong';
+export type VocalRemovalStrength = 'natural' | 'strong' | 'max';
 
 export interface ModuleToggles {
+  vocalRemover: boolean;
   timeStretch: boolean;
   pitchShift: boolean;
   eq: boolean;
@@ -32,6 +34,7 @@ export interface ModuleToggles {
 }
 
 export const DEFAULT_MODULE_TOGGLES: ModuleToggles = {
+  vocalRemover: false,
   timeStretch: true,
   pitchShift: true,
   eq: true,
@@ -45,6 +48,8 @@ export const DEFAULT_MODULE_TOGGLES: ModuleToggles = {
 
 export interface UniqueParams {
   preset: IntensityPreset;
+  vocalRemovalEnabled: boolean;
+  vocalRemovalStrength: VocalRemovalStrength;
   pitchCents: number;
   tempoRate: number;
   eqEnabled: boolean;
@@ -119,7 +124,8 @@ function sleep(ms: number): Promise<void> {
 
 export function generateRandomParams(
   preset: IntensityPreset = 'balanced',
-  toggles: ModuleToggles = DEFAULT_MODULE_TOGGLES
+  toggles: ModuleToggles = DEFAULT_MODULE_TOGGLES,
+  vocalStrength: VocalRemovalStrength = 'strong'
 ): UniqueParams {
   const scale = preset === 'subtle' ? 0.55 : preset === 'strong' ? 1.35 : 1.0;
 
@@ -131,6 +137,8 @@ export function generateRandomParams(
 
   return {
     preset,
+    vocalRemovalEnabled: toggles.vocalRemover,
+    vocalRemovalStrength: vocalStrength,
     pitchCents: toggles.pitchShift ? randomSignedRange(pitchMin, pitchMax) : 0,
     tempoRate: toggles.timeStretch ? 1 + tempoSign * randomRange(tempoDeltaMin, tempoDeltaMax) : 1.0,
     eqEnabled: toggles.eq,
@@ -162,6 +170,252 @@ export function generateRandomParams(
     padStart: toggles.trimPad ? randomRange(0.08, 0.42) : 0,
     padEnd: toggles.trimPad ? randomRange(0.05, 0.18) : 0,
   };
+}
+
+// ============================================================
+// STFT BASS-PRESERVING VOCAL REMOVER (INSTRUMENTAL MODE)
+// ============================================================
+
+function fftRadix2(re: Float32Array, im: Float32Array, inverse: boolean): void {
+  const n = re.length;
+
+  // Bit-reversal permutation
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    while ((j & bit) !== 0) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+
+  // Iterative Cooley-Tukey butterflies
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const ang = ((inverse ? 2 : -2) * Math.PI) / len;
+    const wStepRe = Math.cos(ang);
+    const wStepIm = Math.sin(ang);
+
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1.0;
+      let wIm = 0.0;
+      for (let j = 0; j < half; j++) {
+        const uIdx = i + j;
+        const vIdx = uIdx + half;
+        const vr = re[vIdx] * wRe - im[vIdx] * wIm;
+        const vi = re[vIdx] * wIm + im[vIdx] * wRe;
+
+        re[vIdx] = re[uIdx] - vr;
+        im[vIdx] = im[uIdx] - vi;
+        re[uIdx] += vr;
+        im[uIdx] += vi;
+
+        const nextWRe = wRe * wStepRe - wIm * wStepIm;
+        wIm = wRe * wStepIm + wIm * wStepRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+
+  if (inverse) {
+    const invN = 1.0 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+/**
+ * Frequency-selective STFT Mid/Side vocal remover.
+ * - Preserves sub-bass & kick (< 140 Hz) at 100% level
+ * - Suppresses center-dominant energy across the vocal band (160 Hz - 6 kHz)
+ * - Keeps wide stereo instruments and upper air/cymbals intact
+ * - Gracefully falls back to formant attenuation on mono tracks
+ */
+async function applyVocalRemovalChannels(
+  channels: Float32Array[],
+  sampleRate: number,
+  params: UniqueParams,
+  onChunk?: (fraction: number) => void
+): Promise<Float32Array[]> {
+  if (!params.vocalRemovalEnabled || channels.length === 0 || channels[0].length === 0) {
+    return channels;
+  }
+
+  const strength =
+    params.vocalRemovalStrength === 'natural'
+      ? 0.82
+      : params.vocalRemovalStrength === 'max'
+        ? 1.0
+        : 0.94;
+
+  // Mono fallback: cannot use stereo phase cancellation, apply smooth vocal-formant dip
+  if (channels.length === 1) {
+    let mono = applyBiquadFilter(channels[0], sampleRate, {
+      type: 'peaking',
+      frequency: 1100,
+      gainDb: -10 * strength,
+      Q: 0.85,
+    });
+    mono = applyBiquadFilter(mono, sampleRate, {
+      type: 'peaking',
+      frequency: 2700,
+      gainDb: -8 * strength,
+      Q: 1.1,
+    });
+    onChunk?.(1);
+    return [mono];
+  }
+
+  const left = channels[0];
+  const right = channels[1];
+  const len = Math.min(left.length, right.length);
+
+  const fftSize = 2048;
+  const hop = fftSize >> 2; // 75% overlap for artifact-free reconstruction
+  const halfBins = fftSize >> 1;
+
+  // Sine analysis/synthesis window -> product is exact Hann (COLA constant = 2.0 at 75% overlap)
+  const win = new Float32Array(fftSize);
+  for (let i = 0; i < fftSize; i++) {
+    win[i] = Math.sin((Math.PI * i) / fftSize);
+  }
+
+  // Precompute vocal-band frequency weight per FFT bin
+  const freqWeights = new Float32Array(halfBins + 1);
+  for (let k = 0; k <= halfBins; k++) {
+    const f = (k * sampleRate) / fftSize;
+    if (f < 140) {
+      freqWeights[k] = 0.0; // Preserve kick & sub-bass
+    } else if (f <= 240) {
+      const t = (f - 140) / 100;
+      freqWeights[k] = 0.5 - 0.5 * Math.cos(Math.PI * t);
+    } else if (f <= 5600) {
+      freqWeights[k] = 1.0; // Core vocal fundamentals, formants & presence
+    } else if (f <= 8500) {
+      const t = (f - 5600) / 2900;
+      freqWeights[k] = 1.0 - 0.55 * (0.5 - 0.5 * Math.cos(Math.PI * t));
+    } else {
+      freqWeights[k] = 0.25; // Preserve hi-hats & top air while lightly taming centered sibilance
+    }
+  }
+
+  const outL = new Float32Array(len);
+  const outR = new Float32Array(len);
+  const norm = new Float32Array(len);
+
+  const reL = new Float32Array(fftSize);
+  const imL = new Float32Array(fftSize);
+  const reR = new Float32Array(fftSize);
+  const imR = new Float32Array(fftSize);
+
+  const numFrames = Math.ceil((len + fftSize) / hop);
+
+  for (let frame = 0; frame < numFrames; frame++) {
+    const start = frame * hop - (fftSize >> 1);
+    if (start >= len) break;
+
+    reL.fill(0);
+    imL.fill(0);
+    reR.fill(0);
+    imR.fill(0);
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      if (idx >= 0 && idx < len) {
+        const w = win[i];
+        reL[i] = left[idx] * w;
+        reR[i] = right[idx] * w;
+      }
+    }
+
+    fftRadix2(reL, imL, false);
+    fftRadix2(reR, imR, false);
+
+    // Apply soft Mid/Side center-dominance suppression per frequency bin (symmetric for real IFFT)
+    for (let k = 0; k <= halfBins; k++) {
+      const wFreq = freqWeights[k];
+      if (wFreq <= 0) continue;
+
+      const mRe = 0.5 * (reL[k] + reR[k]);
+      const mIm = 0.5 * (imL[k] + imR[k]);
+      const sRe = 0.5 * (reL[k] - reR[k]);
+      const sIm = 0.5 * (imL[k] - imR[k]);
+
+      const eMid = mRe * mRe + mIm * mIm;
+      const eSide = sRe * sRe + sIm * sIm;
+      const centerRatio = eMid / (eMid + eSide + 1e-12);
+
+      // Suppress bins dominated by center energy; keep wide stereo instrumentation untouched
+      const centerMask = centerRatio <= 0.35 ? 0 : (centerRatio - 0.35) / 0.65;
+      const midGain = Math.max(0, 1.0 - strength * wFreq * Math.pow(centerMask, 1.25));
+
+      // Gentle reverb-tail trim on Side only when bin is heavily center-locked
+      const bleedMask = centerRatio <= 0.8 ? 0 : (centerRatio - 0.8) / 0.2;
+      const sideGain = 1.0 - 0.16 * strength * wFreq * bleedMask;
+
+      const nmRe = mRe * midGain;
+      const nmIm = mIm * midGain;
+      const nsRe = sRe * sideGain;
+      const nsIm = sIm * sideGain;
+
+      const nlRe = nmRe + nsRe;
+      const nlIm = nmIm + nsIm;
+      const nrRe = nmRe - nsRe;
+      const nrIm = nmIm - nsIm;
+
+      reL[k] = nlRe;
+      imL[k] = nlIm;
+      reR[k] = nrRe;
+      imR[k] = nrIm;
+
+      if (k > 0 && k < halfBins) {
+        const conjIdx = fftSize - k;
+        reL[conjIdx] = nlRe;
+        imL[conjIdx] = -nlIm;
+        reR[conjIdx] = nrRe;
+        imR[conjIdx] = -nrIm;
+      }
+    }
+
+    fftRadix2(reL, imL, true);
+    fftRadix2(reR, imR, true);
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      if (idx >= 0 && idx < len) {
+        const w = win[i];
+        outL[idx] += reL[i] * w;
+        outR[idx] += reR[i] * w;
+        norm[idx] += w * w;
+      }
+    }
+
+    if ((frame & 63) === 0) {
+      onChunk?.(Math.min(1, frame / Math.max(1, numFrames)));
+      await sleep(0);
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    if (norm[i] > 1e-5) {
+      const inv = 1.0 / norm[i];
+      outL[i] *= inv;
+      outR[i] *= inv;
+    }
+  }
+
+  onChunk?.(1);
+  return [outL, outR];
 }
 
 // ============================================================
@@ -848,6 +1102,7 @@ function normalizeChannels(channels: Float32Array[], targetDb: number = -1.0): F
 // ============================================================
 
 export const PROCESSING_STEPS = [
+  'Vocal Removal',
   'Time Stretching',
   'Pitch Shifting',
   'Parametric EQ',
@@ -873,31 +1128,22 @@ export async function processAudioBuffer(
     channels.push(new Float32Array(audioBuffer.getChannelData(ch)));
   }
 
-  // Step 1: Time Stretching
+  // Step 1: Vocal Removal (runs first on untouched stereo phase image)
   onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: 0 });
   await sleep(10);
-  {
-    const next: Float32Array[] = [];
-    for (let ch = 0; ch < numChannels; ch++) {
-      next.push(
-        await applyTimeStretch(channels[ch], sampleRate, params.tempoRate, (f) => {
-          const pct = Math.round(((ch + f) / numChannels) * 100);
-          onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: pct });
-        })
-      );
-    }
-    channels = next;
-  }
+  channels = await applyVocalRemovalChannels(channels, sampleRate, params, (f) => {
+    onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: Math.round(f * 100) });
+  });
   onProgress?.({ step: 1, totalSteps, stepName: PROCESSING_STEPS[0], percent: 100 });
 
-  // Step 2: Pitch Shifting
+  // Step 2: Time Stretching
   onProgress?.({ step: 2, totalSteps, stepName: PROCESSING_STEPS[1], percent: 0 });
   await sleep(10);
   {
     const next: Float32Array[] = [];
     for (let ch = 0; ch < numChannels; ch++) {
       next.push(
-        await applyPitchShift(channels[ch], sampleRate, params.pitchCents, (f) => {
+        await applyTimeStretch(channels[ch], sampleRate, params.tempoRate, (f) => {
           const pct = Math.round(((ch + f) / numChannels) * 100);
           onProgress?.({ step: 2, totalSteps, stepName: PROCESSING_STEPS[1], percent: pct });
         })
@@ -907,48 +1153,65 @@ export async function processAudioBuffer(
   }
   onProgress?.({ step: 2, totalSteps, stepName: PROCESSING_STEPS[1], percent: 100 });
 
-  // Step 3: Parametric EQ
+  // Step 3: Pitch Shifting
   onProgress?.({ step: 3, totalSteps, stepName: PROCESSING_STEPS[2], percent: 0 });
   await sleep(10);
-  channels = channels.map((ch) => applyEQ(ch, sampleRate, params));
+  {
+    const next: Float32Array[] = [];
+    for (let ch = 0; ch < numChannels; ch++) {
+      next.push(
+        await applyPitchShift(channels[ch], sampleRate, params.pitchCents, (f) => {
+          const pct = Math.round(((ch + f) / numChannels) * 100);
+          onProgress?.({ step: 3, totalSteps, stepName: PROCESSING_STEPS[2], percent: pct });
+        })
+      );
+    }
+    channels = next;
+  }
   onProgress?.({ step: 3, totalSteps, stepName: PROCESSING_STEPS[2], percent: 100 });
 
-  // Step 4: Stereo Chorus
+  // Step 4: Parametric EQ
   onProgress?.({ step: 4, totalSteps, stepName: PROCESSING_STEPS[3], percent: 0 });
   await sleep(10);
-  channels = channels.map((ch, idx) => applyChorus(ch, sampleRate, params, idx));
+  channels = channels.map((ch) => applyEQ(ch, sampleRate, params));
   onProgress?.({ step: 4, totalSteps, stepName: PROCESSING_STEPS[3], percent: 100 });
 
-  // Step 5: Noise Floor
+  // Step 5: Stereo Chorus
   onProgress?.({ step: 5, totalSteps, stepName: PROCESSING_STEPS[4], percent: 0 });
   await sleep(10);
-  channels = channels.map((ch) => applyNoise(ch, sampleRate, params));
+  channels = channels.map((ch, idx) => applyChorus(ch, sampleRate, params, idx));
   onProgress?.({ step: 5, totalSteps, stepName: PROCESSING_STEPS[4], percent: 100 });
 
-  // Step 6: FFT Convolution Reverb
+  // Step 6: Noise Floor
   onProgress?.({ step: 6, totalSteps, stepName: PROCESSING_STEPS[5], percent: 0 });
   await sleep(10);
-  channels = await applyReverbChannels(channels, sampleRate, params);
+  channels = channels.map((ch) => applyNoise(ch, sampleRate, params));
   onProgress?.({ step: 6, totalSteps, stepName: PROCESSING_STEPS[5], percent: 100 });
 
-  // Step 7: Delay & Stereo Width
+  // Step 7: FFT Convolution Reverb
   onProgress?.({ step: 7, totalSteps, stepName: PROCESSING_STEPS[6], percent: 0 });
+  await sleep(10);
+  channels = await applyReverbChannels(channels, sampleRate, params);
+  onProgress?.({ step: 7, totalSteps, stepName: PROCESSING_STEPS[6], percent: 100 });
+
+  // Step 8: Delay & Stereo Width
+  onProgress?.({ step: 8, totalSteps, stepName: PROCESSING_STEPS[7], percent: 0 });
   await sleep(10);
   channels = applyDelayChannels(channels, sampleRate, params);
   channels = applyStereoWidth(channels, params.stereoWidth);
-  onProgress?.({ step: 7, totalSteps, stepName: PROCESSING_STEPS[6], percent: 100 });
-
-  // Step 8: Trim & Pad
-  onProgress?.({ step: 8, totalSteps, stepName: PROCESSING_STEPS[7], percent: 0 });
-  await sleep(10);
-  channels = trimAndPadChannels(channels, sampleRate, params);
   onProgress?.({ step: 8, totalSteps, stepName: PROCESSING_STEPS[7], percent: 100 });
 
-  // Step 9: Normalization
+  // Step 9: Trim & Pad
   onProgress?.({ step: 9, totalSteps, stepName: PROCESSING_STEPS[8], percent: 0 });
   await sleep(10);
-  channels = normalizeChannels(channels, -1.0);
+  channels = trimAndPadChannels(channels, sampleRate, params);
   onProgress?.({ step: 9, totalSteps, stepName: PROCESSING_STEPS[8], percent: 100 });
+
+  // Step 10: Normalization
+  onProgress?.({ step: 10, totalSteps, stepName: PROCESSING_STEPS[9], percent: 0 });
+  await sleep(10);
+  channels = normalizeChannels(channels, -1.0);
+  onProgress?.({ step: 10, totalSteps, stepName: PROCESSING_STEPS[9], percent: 100 });
 
   const outLen = Math.max(1, ...channels.map((ch) => ch.length));
   const ctx = new OfflineAudioContext(numChannels, outLen, sampleRate);
@@ -1170,14 +1433,28 @@ export function createDemoAudioBuffer(ctx: BaseAudioContext): AudioBuffer {
       r += bell * nEnv * pan * 0.35;
     }
 
-    // Warm bass pulse
+    // Warm center bass pulse (< 140 Hz, preserved by vocal remover)
     const beatT = t % 1.0;
     const bassFreq = t < 2.0 ? 110.0 : 87.31;
     const bassEnv = Math.min(1, beatT * 40) * Math.exp(-beatT * 4.0);
     const bass = Math.sin(2 * Math.PI * bassFreq * t) * bassEnv * 0.24;
 
-    left[i] = Math.tanh((l + bass) * 1.15) * 0.82;
-    right[i] = Math.tanh((r + bass) * 1.15) * 0.82;
+    // Centered vocal-range formant lead (demonstrates live Vocal Remover isolation)
+    const leadStep = Math.floor(t / 1.0);
+    const leadFreqs = [523.25, 659.25, 587.33, 440.0];
+    const lt = t - leadStep * 1.0;
+    const leadFreq = leadFreqs[leadStep % leadFreqs.length];
+    const vibrato = 1 + 0.008 * Math.sin(2 * Math.PI * 5.2 * lt);
+    const leadEnv = Math.min(1, lt * 12) * Math.exp(-lt * 1.4) * Math.min(1, (1.0 - lt) * 14);
+    const leadVoice =
+      (Math.sin(2 * Math.PI * leadFreq * vibrato * lt) * 0.6 +
+        Math.sin(2 * Math.PI * leadFreq * 2 * vibrato * lt) * 0.3 +
+        Math.sin(2 * Math.PI * leadFreq * 3 * vibrato * lt) * 0.14) *
+      leadEnv *
+      0.24;
+
+    left[i] = Math.tanh((l + bass + leadVoice) * 1.1) * 0.82;
+    right[i] = Math.tanh((r + bass + leadVoice) * 1.1) * 0.82;
   }
 
   return buffer;

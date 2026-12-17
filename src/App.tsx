@@ -12,6 +12,7 @@ import {
   Check,
   ShieldCheck,
   Sliders,
+  MicOff,
 } from 'lucide-react';
 import {
   generateRandomParams,
@@ -23,6 +24,7 @@ import {
   DEFAULT_MODULE_TOGGLES,
   PROCESSING_STEPS,
   type IntensityPreset,
+  type VocalRemovalStrength,
   type ModuleToggles,
   type UniqueParams,
   type ProcessingProgress,
@@ -47,17 +49,25 @@ const PRESETS: { id: IntensityPreset; label: string; hint: string }[] = [
   { id: 'strong', label: 'Strong', hint: 'Deep spectral, timing, and spatial reshaping' },
 ];
 
+const VOCAL_STRENGTHS: { id: VocalRemovalStrength; label: string }[] = [
+  { id: 'natural', label: 'Natural' },
+  { id: 'strong', label: 'Strong' },
+  { id: 'max', label: 'Max' },
+];
+
+type DspRackToggleKey = Exclude<keyof ModuleToggles, 'vocalRemover'>;
+
 interface ChainModuleDef {
   stepIndex: number;
   code: string;
   title: string;
-  toggleKey: keyof ModuleToggles;
+  toggleKey: DspRackToggleKey;
   formatValue: (params: UniqueParams | null, enabled: boolean) => string;
 }
 
 const CHAIN_MODULES: ChainModuleDef[] = [
   {
-    stepIndex: 1,
+    stepIndex: 2,
     code: '01',
     title: 'Time Stretch',
     toggleKey: 'timeStretch',
@@ -69,7 +79,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 2,
+    stepIndex: 3,
     code: '02',
     title: 'Pitch Shift',
     toggleKey: 'pitchShift',
@@ -80,7 +90,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 3,
+    stepIndex: 4,
     code: '03',
     title: 'Parametric EQ',
     toggleKey: 'eq',
@@ -91,7 +101,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 4,
+    stepIndex: 5,
     code: '04',
     title: 'Stereo Chorus',
     toggleKey: 'chorus',
@@ -102,7 +112,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 5,
+    stepIndex: 6,
     code: '05',
     title: 'Noise Floor',
     toggleKey: 'noise',
@@ -113,7 +123,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 6,
+    stepIndex: 7,
     code: '06',
     title: 'FFT Reverb',
     toggleKey: 'reverb',
@@ -124,7 +134,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 7,
+    stepIndex: 8,
     code: '07',
     title: 'Slapback Delay',
     toggleKey: 'delay',
@@ -136,7 +146,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 7,
+    stepIndex: 8,
     code: '08',
     title: 'Stereo Width',
     toggleKey: 'stereoWidth',
@@ -147,7 +157,7 @@ const CHAIN_MODULES: ChainModuleDef[] = [
     },
   },
   {
-    stepIndex: 8,
+    stepIndex: 9,
     code: '09',
     title: 'Trim, Pad & Norm',
     toggleKey: 'trimPad',
@@ -174,6 +184,7 @@ export default function App() {
 
   // Processing configuration
   const [preset, setPreset] = useState<IntensityPreset>('balanced');
+  const [vocalStrength, setVocalStrength] = useState<VocalRemovalStrength>('strong');
   const [toggles, setToggles] = useState<ModuleToggles>(DEFAULT_MODULE_TOGGLES);
 
   // Live A/B player state
@@ -406,7 +417,7 @@ export default function App() {
     if (!originalBuffer) return;
 
     stopPlayback(true);
-    const newParams = generateRandomParams(preset, toggles);
+    const newParams = generateRandomParams(preset, toggles, vocalStrength);
     setParams(newParams);
     setAppState('processing');
     setProgress({ step: 1, totalSteps: PROCESSING_STEPS.length, stepName: 'Initializing...', percent: 0 });
@@ -424,7 +435,7 @@ export default function App() {
       setErrorMsg(`DSP processing failed: ${(err as Error).message}`);
       setAppState('error');
     }
-  }, [originalBuffer, preset, toggles, stopPlayback]);
+  }, [originalBuffer, preset, toggles, vocalStrength, stopPlayback]);
 
   const handleDownload = useCallback(() => {
     if (!processedBuffer) return;
@@ -433,12 +444,28 @@ export default function App() {
     const a = document.createElement('a');
     a.href = url;
     const baseName = fileInfo?.name?.replace(/\.[^.]+$/, '') || 'audio';
-    a.download = `${baseName}_unique.wav`;
+    const onlyVocals =
+      params?.vocalRemovalEnabled &&
+      !toggles.timeStretch &&
+      !toggles.pitchShift &&
+      !toggles.eq &&
+      !toggles.chorus &&
+      !toggles.noise &&
+      !toggles.reverb &&
+      !toggles.delay &&
+      !toggles.stereoWidth &&
+      !toggles.trimPad;
+    const suffix = onlyVocals
+      ? '_instrumental'
+      : params?.vocalRemovalEnabled
+        ? '_instrumental_unique'
+        : '_unique';
+    a.download = `${baseName}${suffix}.wav`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 10000);
-  }, [processedBuffer, fileInfo]);
+  }, [processedBuffer, fileInfo, params, toggles]);
 
   const handleReset = useCallback(() => {
     stopPlayback(true);
@@ -457,6 +484,28 @@ export default function App() {
 
   const toggleModule = useCallback((key: keyof ModuleToggles) => {
     setToggles((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const setInstrumentalOnlyMode = useCallback(() => {
+    setToggles({
+      vocalRemover: true,
+      timeStretch: false,
+      pitchShift: false,
+      eq: false,
+      chorus: false,
+      noise: false,
+      reverb: false,
+      delay: false,
+      stereoWidth: false,
+      trimPad: false,
+    });
+  }, []);
+
+  const enableAllDspModules = useCallback(() => {
+    setToggles((prev) => ({
+      ...DEFAULT_MODULE_TOGGLES,
+      vocalRemover: prev.vocalRemover,
+    }));
   }, []);
 
   useEffect(() => {
@@ -480,10 +529,13 @@ export default function App() {
     );
   }, [progress]);
 
-  const enabledCount = useMemo(
-    () => Object.values(toggles).filter(Boolean).length,
+  const dspEnabledCount = useMemo(
+    () => CHAIN_MODULES.filter((m) => toggles[m.toggleKey]).length,
     [toggles]
   );
+
+  const anyActive = toggles.vocalRemover || dspEnabledCount > 0;
+  const isInstrumentalOnly = toggles.vocalRemover && dspEnabledCount === 0;
 
   const activePresetInfo = PRESETS.find((p) => p.id === preset) ?? PRESETS[1];
 
@@ -730,7 +782,7 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      disabled={appState === 'processing' || enabledCount === 0}
+                      disabled={appState === 'processing' || !anyActive}
                       onClick={() => void handleProcess()}
                       className="flex-1 min-w-[210px] py-3 px-5 rounded-xl bg-[#E5A93C] hover:bg-[#EEB854] text-[#111215] font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                     >
@@ -744,7 +796,17 @@ export default function App() {
                       ) : processedBuffer ? (
                         <>
                           <RefreshCw size={16} />
-                          <span>Generate New Variant</span>
+                          <span>{isInstrumentalOnly ? 'Re-extract Instrumental' : 'Generate New Variant'}</span>
+                        </>
+                      ) : isInstrumentalOnly ? (
+                        <>
+                          <MicOff size={16} />
+                          <span>Remove Vocals</span>
+                        </>
+                      ) : toggles.vocalRemover ? (
+                        <>
+                          <Sliders size={16} />
+                          <span>Remove Vocals &amp; Process</span>
                         </>
                       ) : (
                         <>
@@ -800,20 +862,24 @@ export default function App() {
             <div className="rounded-xl border border-[#22252D] bg-[#14161B] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#8C919D]">
               <span>Need batch terminal processing with FFmpeg and MP3/FLAC export?</span>
               <code className="font-mono-tech text-[11px] px-2 py-1 rounded bg-[#0C0D10] border border-[#272B34] text-[#EFECE6]">
-                python audio_unique.py input.mp3 output.mp3
+                {toggles.vocalRemover
+                  ? 'python audio_unique.py input.mp3 output.mp3 --remove-vocals'
+                  : 'python audio_unique.py input.mp3 output.mp3'}
               </code>
             </div>
           </section>
 
-          {/* RIGHT: 9-MODULE DSP SIGNAL CHAIN RACK */}
-          <aside className="lg:col-span-5 xl:col-span-4 chassis-panel rounded-2xl p-5 space-y-4">
+          {/* RIGHT: VOCAL REMOVER + 9-MODULE DSP SIGNAL CHAIN RACK */}
+          <aside className="lg:col-span-5 xl:col-span-4 chassis-panel rounded-2xl p-5 space-y-3.5">
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="font-mono-tech text-xs uppercase tracking-[0.14em] text-[#989DA8]">
                   Signal Chain
                 </h2>
                 <p className="text-xs text-[#626774] mt-0.5">
-                  {enabledCount} of {CHAIN_MODULES.length} modules active
+                  {toggles.vocalRemover
+                    ? `Vocal Remover + ${dspEnabledCount}/${CHAIN_MODULES.length} DSP`
+                    : `${dspEnabledCount} of ${CHAIN_MODULES.length} modules active`}
                 </p>
               </div>
               {appState === 'done' && (
@@ -821,6 +887,92 @@ export default function App() {
                   <Check size={12} />
                   Ready
                 </span>
+              )}
+            </div>
+
+            {/* Vocal Remover (Instrumental Mode) */}
+            <div
+              className={`rounded-xl border p-3 transition-colors space-y-2.5 ${
+                toggles.vocalRemover
+                  ? 'border-[#38C6B4]/45 bg-[#38C6B4]/[0.07]'
+                  : 'border-[#23262E] bg-[#121419]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 border ${
+                      toggles.vocalRemover
+                        ? 'bg-[#38C6B4]/20 border-[#38C6B4]/40 text-[#38C6B4]'
+                        : 'bg-[#181A1F] border-[#272B34] text-[#8C919D]'
+                    }`}
+                  >
+                    <MicOff size={14} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-[#EFECE6]">Remove Vocals</span>
+                      {appState === 'processing' && progress?.step === 1 && toggles.vocalRemover && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#E5A93C] animate-pulse" />
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#7D8290]">
+                      Keep instrumental &amp; bass · STFT
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={toggles.vocalRemover}
+                  aria-label="Toggle vocal remover"
+                  disabled={appState === 'processing'}
+                  onClick={() => toggleModule('vocalRemover')}
+                  className={`relative w-10 h-5.5 rounded-full transition-colors flex-shrink-0 cursor-pointer disabled:opacity-40 ${
+                    toggles.vocalRemover ? 'bg-[#38C6B4]' : 'bg-[#2A2E38]'
+                  }`}
+                >
+                  <span
+                    className={`block w-4 h-4 rounded-full bg-[#111215] transition-transform ${
+                      toggles.vocalRemover ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {toggles.vocalRemover && (
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <div className="inline-flex items-center rounded-md bg-[#0C0D10] p-0.5 border border-[#23262E]">
+                    {VOCAL_STRENGTHS.map((s) => {
+                      const active = vocalStrength === s.id;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          disabled={appState === 'processing'}
+                          onClick={() => setVocalStrength(s.id)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+                            active
+                              ? 'bg-[#38C6B4]/20 text-[#38C6B4]'
+                              : 'text-[#8C919D] hover:text-[#EFECE6]'
+                          }`}
+                        >
+                          {s.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={appState === 'processing'}
+                    onClick={isInstrumentalOnly ? enableAllDspModules : setInstrumentalOnlyMode}
+                    className="font-mono-tech text-[10px] px-2 py-1 rounded border border-[#2D313C] bg-[#181A1F] hover:bg-[#22252E] text-[#989DA8] hover:text-[#EFECE6] transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    {isInstrumentalOnly ? '+ Enable DSP' : 'Music only'}
+                  </button>
+                </div>
               )}
             </div>
 
